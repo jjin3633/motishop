@@ -289,7 +289,8 @@ td.actions-cell .btn-cancel { white-space:nowrap; }
   <div class="login-box">
     <div class="login-logo">Moti <span>Shop</span></div>
     <div class="login-sub">관리자 로그인</div>
-    <input type="password" id="pwInput" placeholder="비밀번호" onkeydown="if(event.key==='Enter')login()" />
+    <input type="password" id="pwInput" placeholder="비밀번호" onkeydown="if(event.key==='Enter')document.getElementById('totpInput').focus()" />
+    <input type="text" id="totpInput" placeholder="2단계 인증 코드 (6자리, 미사용 시 빈칸)" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" onkeydown="if(event.key==='Enter')login()" />
     <button onclick="login()">로그인</button>
     <div class="login-err" id="loginErr">비밀번호가 올바르지 않습니다</div>
   </div>
@@ -696,23 +697,39 @@ td.actions-cell .btn-cancel { white-space:nowrap; }
 <script>
 // 보안: 클라이언트에 비번 하드코딩 X — 입력값을 서버 검증 후 sessionStorage에 보관
 let ADMIN_PW = sessionStorage.getItem('admin_pw') || '';
+let ADMIN_TOTP = sessionStorage.getItem('admin_totp') || '';
 let allSubscribers = [];
 let revenueChart = null;
 let selectedYear = new Date().getFullYear().toString();
 
+// 어드민 요청 공통 헤더 (비번 + 선택적 TOTP)
+function adminHeaders(extra = {}) {
+  const h = { 'x-admin-pw': ADMIN_PW, ...extra };
+  if (ADMIN_TOTP) h['x-admin-totp'] = ADMIN_TOTP;
+  return h;
+}
+
 async function login() {
   const pw = document.getElementById('pwInput').value;
-  if (!pw) { document.getElementById('loginErr').style.display = 'block'; return; }
-  // 서버측 검증: 어드민 보호 엔드포인트 호출 → 200이면 통과
+  const totp = document.getElementById('totpInput').value.trim();
+  if (!pw) { document.getElementById('loginErr').textContent = '비밀번호를 입력하세요'; document.getElementById('loginErr').style.display = 'block'; return; }
   try {
-    const res = await fetch('/api/subscribers', { headers: { 'x-admin-pw': pw } });
+    const headers = { 'x-admin-pw': pw };
+    if (totp) headers['x-admin-totp'] = totp;
+    const res = await fetch('/api/subscribers', { headers });
     if (res.ok) {
       ADMIN_PW = pw;
+      ADMIN_TOTP = totp;
       sessionStorage.setItem('admin_pw', pw);
+      if (totp) sessionStorage.setItem('admin_totp', totp);
+      else sessionStorage.removeItem('admin_totp');
       document.getElementById('loginWrap').style.display = 'none';
       document.getElementById('app').style.display = 'block';
       loadAll();
     } else {
+      const body = await res.json().catch(() => ({}));
+      if (body.totp_required) document.getElementById('loginErr').textContent = '2단계 인증 코드가 올바르지 않습니다';
+      else document.getElementById('loginErr').textContent = '비밀번호가 올바르지 않습니다';
       document.getElementById('loginErr').style.display = 'block';
     }
   } catch (e) {
@@ -720,11 +737,11 @@ async function login() {
   }
 }
 
-function logout() { sessionStorage.removeItem('admin_pw'); ADMIN_PW = ''; location.reload(); }
+function logout() { sessionStorage.removeItem('admin_pw'); sessionStorage.removeItem('admin_totp'); ADMIN_PW = ''; ADMIN_TOTP = ''; location.reload(); }
 
 // 자동 로그인 — sessionStorage에 비번 있으면 서버 검증 후 진입
 if (ADMIN_PW) {
-  fetch('/api/subscribers', { headers: { 'x-admin-pw': ADMIN_PW } }).then(res => {
+  fetch('/api/subscribers', { headers: adminHeaders() }).then(res => {
     if (res.ok) {
       document.getElementById('loginWrap').style.display = 'none';
       document.getElementById('app').style.display = 'block';

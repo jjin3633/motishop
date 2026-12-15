@@ -82,7 +82,7 @@ app.use(express.json({
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', cfg.CORS_ORIGIN);
   res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-admin-pw, x-session-token');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-admin-pw, x-admin-totp, x-session-token');
   if (req.method === 'OPTIONS') return res.sendStatus(200);
   next();
 });
@@ -715,7 +715,11 @@ app.post('/api/subscribe', subscribeLimiter, async (req, res) => {
 // ── 관리자 페이지 ──
 app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'admin.html')));
 
-// adminAuth — brute-force 카운트 + timing-safe 비교 (단순 === 비교는 timing leak)
+// adminAuth — brute-force 카운트 + timing-safe 비교 + TOTP 2FA (선택)
+const { verifyTOTP } = require('./totp');
+// 2FA 세션 캐시 — IP+pw_hash → expiresAt. TOTP 1회 통과 후 2시간 재검증 생략.
+const adminTotpCache = new Map();
+const ADMIN_TOTP_CACHE_MS = 2 * 60 * 60 * 1000; // 2시간
 function adminAuth(req, res, next) {
   const ip = req.ip || 'unknown';
   const now = Date.now();
@@ -747,6 +751,23 @@ function adminAuth(req, res, next) {
     recordFailure();
     return res.status(403).json({ ok: false, msg: 'Forbidden' });
   }
+
+  // 2FA TOTP 검증 — ADMIN_TOTP_SECRET 설정 시에만 필수 (하위 호환: 미설정이면 스킵)
+  const totpSecret = process.env.ADMIN_TOTP_SECRET || '';
+  if (totpSecret) {
+    const cacheKey = ip + ':' + crypto.createHash('sha256').update(sent).digest('hex');
+    const cachedUntil = adminTotpCache.get(cacheKey);
+    if (!cachedUntil || cachedUntil < now) {
+      // 캐시 없음/만료 → TOTP 재검증
+      const totp = String(req.headers['x-admin-totp'] || '');
+      if (!verifyTOTP(totpSecret, totp)) {
+        recordFailure();
+        return res.status(401).json({ ok: false, msg: '2단계 인증 코드가 올바르지 않습니다', totp_required: true });
+      }
+      adminTotpCache.set(cacheKey, now + ADMIN_TOTP_CACHE_MS);
+    }
+  }
+
   // 성공 — 실패 카운트 리셋
   adminAuthFailures.delete(ip);
   next();
