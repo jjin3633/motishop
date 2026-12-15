@@ -1716,7 +1716,7 @@ async function submitUpdateCard() {
   const idNum   = document.getElementById('ucIdNum').value.trim();
   const isBiz   = !!currentSubscriber?.business_number;
 
-  if (cardNum.length !== 16) { showUcErr('카드번호 16자리를 입력해주세요.', 'ucCardNum'); return; }
+  if (cardNum.length < 14 || cardNum.length > 19) { showUcErr('카드번호 자릿수가 올바르지 않습니다 (14~19자리).', 'ucCardNum'); return; }
   if (cardExp.length !== 4) { showUcErr('유효기간 MMYY 4자리를 입력해주세요.', 'ucCardExp'); return; }
   const expMm = parseInt(cardExp.slice(0, 2), 10);
   if (expMm < 1 || expMm > 12) { showUcErr('카드 만료 월(MM)이 올바르지 않습니다.', 'ucCardExp'); return; }
