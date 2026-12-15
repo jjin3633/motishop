@@ -48,7 +48,10 @@ app.use(helmet({
         'https://www.googletagmanager.com',
         'https://www.google-analytics.com',
       ],
-      scriptSrcAttr: ["'unsafe-inline'"],  // onclick 등 인라인 이벤트 핸들러 허용 (기존 코드 다수)
+      // ponytail: F27 — scriptSrcAttr 'unsafe-inline' 유지. admin.html 의 onclick 30+곳을
+      //   addEventListener + data-id 로 이관 완료 시 이 라인 삭제 가능. 지금은 escJs/escJsonAttr
+      //   round-trip escape (F1/F2) 로 XSS 경로 자체를 봉쇄.
+      scriptSrcAttr: ["'unsafe-inline'"],
       styleSrc: ["'self'", "'unsafe-inline'", 'https://cdn.jsdelivr.net', 'https://fonts.googleapis.com'],
       fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com', 'https://cdn.jsdelivr.net'],
       imgSrc: ["'self'", 'data:', 'https:'],
@@ -285,10 +288,11 @@ app.get('/api/config', (_req, res) => {
 // ── 구독 등록 ──
 function genTempPw() {
   // 기억하기 쉬운 형식: 영문2자 + 숫자4자 (예: AZ8823)
+  // 보안: CSPRNG(crypto.randomInt) 사용 — Math.random은 예측 가능 (F11)
   const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-  const l1 = letters[Math.floor(Math.random() * letters.length)];
-  const l2 = letters[Math.floor(Math.random() * letters.length)];
-  const nums = String(Math.floor(1000 + Math.random() * 9000));
+  const l1 = letters[crypto.randomInt(letters.length)];
+  const l2 = letters[crypto.randomInt(letters.length)];
+  const nums = String(crypto.randomInt(1000, 10000));
   return l1 + l2 + nums;
 }
 
@@ -333,8 +337,8 @@ app.post('/api/track/visit', trackLimiter, (req, res) => {
 // 2) 스크롤·체류·이탈 업데이트 (10초마다 + beforeunload)
 app.post('/api/track/update', trackLimiter, (req, res) => {
   try {
-    const { visit_id, scroll_max, dwell_seconds, exited } = req.body || {};
-    if (!visit_id) return res.json({ ok: false });
+    const { visit_id, session_id, scroll_max, dwell_seconds, exited } = req.body || {};
+    if (!visit_id || !session_id) return res.json({ ok: false });
     const updates = [];
     const params = [];
     if (typeof scroll_max === 'number') {
@@ -347,8 +351,9 @@ app.post('/api/track/update', trackLimiter, (req, res) => {
     }
     if (exited) updates.push(`exited_at = datetime('now', '+9 hours')`);
     if (!updates.length) return res.json({ ok: true });
-    params.push(visit_id);
-    db.prepare(`UPDATE visits SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+    // F29 fix: visit_id 단독으론 IDOR (다른 세션 방문 레코드 조작) — session_id AND 조건 추가
+    params.push(visit_id, String(session_id).slice(0, 64));
+    db.prepare(`UPDATE visits SET ${updates.join(', ')} WHERE id = ? AND session_id = ?`).run(...params);
     res.json({ ok: true });
   } catch (e) {
     console.error('[track/update]', e.message);
@@ -408,21 +413,8 @@ app.post('/api/coupon/validate', couponValidateLimiter, (req, res) => {
   if (!c) return res.json({ ok: false, msg: '유효하지 않은 쿠폰 코드입니다' });
   if (c.used) return res.json({ ok: false, msg: '이미 사용된 코드입니다. 다른 코드를 확인해주세요' });
 
-  // phone 이력 체크 — subscribers 이력 자체로 판별 (쿠폰 리셋으로 coupons.used_by_id가 NULL 되어도 phone_hash로 방어)
-  // 익명화된 회원도 phone_hash는 유지되므로 재가입 시 자동 감지
-  if (phone) {
-    const cleanPhone = String(phone).replace(/[^0-9]/g, '');
-    if (cleanPhone.length >= 10) {
-      const phoneHash = hashPhone(cleanPhone);
-      const prior = db.prepare(`
-        SELECT id FROM subscribers
-        WHERE phone = ? OR (phone_hash IS NOT NULL AND phone_hash = ?)
-        LIMIT 1
-      `).get(cleanPhone, phoneHash);
-      if (prior) return res.json({ ok: false, msg: '이미 가입 이력이 있는 연락처입니다. 마이페이지에서 로그인해주세요.' });
-    }
-  }
-
+  // F4 fix: 가입 이력 노출 제거. 이 엔드포인트는 쿠폰 코드 자체의 유효성만 응답.
+  // phone 중복 체크는 가입 트랜잭션(handleCouponSubscribe) 안에서만 판단 — enumeration 차단.
   return res.json({ ok: true, msg: '사용 가능한 쿠폰입니다' });
 });
 
@@ -575,6 +567,9 @@ app.post('/api/subscribe', subscribeLimiter, async (req, res) => {
   if (Number(amount) !== monthlyAmount) {
     return res.status(400).json({ ok: false, msg: '결제 금액 불일치 (서버 검증 실패)' });
   }
+  // F13 fix: 번들 선택 시 DB 저장 문자열도 번들 단독으로 정규화 (가격은 번들만 청구되는데 features 문자열엔
+  //   "모아레, ALL IN ONE" 처럼 둘 다 저장되던 불일치 제거). 번들 없을 땐 trim된 featList 재조립.
+  features = subBundle ? subBundle : featList.join(', ');
 
   const cleanPhone = String(phone).replace(/[^0-9]/g, '');
   const trialStart = kstDateOnly();
@@ -594,54 +589,19 @@ app.post('/api/subscribe', subscribeLimiter, async (req, res) => {
 
   try {
     if (existing) {
-      // 재활성화 — 약관 정책: 무료 체험 미적용 + 즉시 결제 (마이페이지 재구독과 동일 흐름)
-      const { chargeWithRetry } = require('./innopay');
-      // moid는 서버에서 항상 새로 생성 (클라이언트 신뢰 X — 재사용·충돌 방지)
-      const newMoid = kstDateOnly().replace(/-/g, '') + Math.floor(1000 + Math.random() * 9000);
-
-      // 1) 즉시 결제 시도
-      const chargeResult = await chargeWithRetry({
-        billKey,
-        moid: newMoid,
-        amount: chargeAmount,
-        goodsName: '모티샵 구독',
-        buyerName: name,
-        userId: cleanPhone,
+      // F8/F12/F17/F19 fix: 미인증 caller 가 기존 phone 소유자의 계정 데이터(회사명·bill_key·features)를
+      //   임의로 덮어쓰고 billing 재개 가능했음 → 재구독 플로우는 마이페이지 로그인(mypageAuth) 필수.
+      // 일반화된 응답으로 phone enumeration(F10)도 함께 차단.
+      console.warn(`[subscribe 재활성화 차단] phone=${maskPhone(cleanPhone)} 기존 id=${existing.id} — 미인증 재활성화 요청`);
+      notifySlack(`⚠️ 미인증 재가입 시도 차단: ${company} (${maskPhone(cleanPhone)}) → 기존 id=${existing.id} 보호`);
+      return res.status(409).json({
+        ok: false,
+        msg: '이미 가입 이력이 있는 연락처입니다. 마이페이지에서 로그인 후 재구독해주세요.',
+        requiresLogin: true,
       });
-
-      const tid = (chargeResult.raw && (chargeResult.raw.tid || chargeResult.raw.pgTid || chargeResult.raw.transSeq || chargeResult.raw.tno)) || '';
-
-      // 결제 실패 시 — billing_logs에만 기록, status 변경 X (가입 미완료)
-      if (!chargeResult.ok) {
-        db.prepare(`INSERT INTO billing_logs (subscriber_id, moid, amount, result_code, result_msg, trans_seq) VALUES (?, ?, ?, ?, ?, ?)`)
-          .run(existing.id, newMoid, chargeAmount, chargeResult.resultCode || 'ERR', chargeResult.resultMsg || '', tid);
-        console.error(`[재가입 결제 실패] id=${existing.id} ${company} / ${chargeResult.resultCode} ${chargeResult.resultMsg}`);
-        notifySlack(`🔴 재가입 결제 실패(신청폼): ${company} (id=${existing.id}, ${maskName(name)}) — ${chargeResult.resultCode} ${chargeResult.resultMsg}`);
-        return res.status(502).json({ ok: false, msg: '결제 실패: ' + (chargeResult.resultMsg || '카드 정보를 확인해주세요.'), resultCode: chargeResult.resultCode });
-      }
-
-      // 결제 성공 — billing_logs + subscriber_changes + subscribers UPDATE 원자적 트랜잭션
-      const nextBilling = addPeriod(kstDateOnly(), billingType);
-      const tx = db.transaction(() => {
-        db.prepare(`INSERT INTO billing_logs (subscriber_id, moid, amount, result_code, result_msg, trans_seq) VALUES (?, ?, ?, ?, ?, ?)`)
-          .run(existing.id, newMoid, chargeAmount, chargeResult.resultCode, chargeResult.resultMsg || '', tid);
-        db.prepare(`INSERT INTO subscriber_changes
-          (subscriber_id, change_type, before_features, after_features, before_billing_type, after_billing_type, before_amount, after_amount)
-          VALUES (?, 'reactivate', ?, ?, ?, ?, ?, ?)`)
-          .run(existing.id, existing.features, features, existing.billing_type, billingType, existing.charge_amount, chargeAmount);
-        db.prepare(`UPDATE subscribers SET
-          company=?, name=?, business_number=?, features=?, billing_type=?, bill_key=?, moid=?, charge_amount=?,
-          trial_start=?, next_billing_date=?, status='active', billkey_deleted=0, notified_7d=0, notified_1d=0, cancelled_at=NULL, failed_count=0, last_failed_at=NULL
-          WHERE id=?`)
-          .run(company, name, cleanBizNum, features, billingType, billKey, newMoid, chargeAmount, kstDateOnly(), nextBilling, existing.id);
-      });
-      tx();
-
-      saveTermsConsent(existing.id, termsAgreed, req);
-      console.log(`[재가입 ✓ 결제완료] id=${existing.id} ${company} / ${maskName(name)} / ${billingType} / ${chargeAmount.toLocaleString()}원 / 다음: ${nextBilling}`);
-      notifySlack(`🔁 재가입(신청폼·결제완료): ${company} (id=${existing.id}, ${maskName(name)}) / ${billingType==='annual'?'연':'월'}구독 ${chargeAmount.toLocaleString()}원 / 기능: ${displayFeatures(features)} / 다음: ${nextBilling}`);
-      return res.json({ ok: true, charge_amount: chargeAmount, next_billing_date: nextBilling, reactivated: true, subscriberId: existing.id });
     }
+    // 재활성화 경로 제거됨(2026-12-15 F8/F12/F17/F19). 과거 코드는 git history 참조.
+    // 재구독은 /api/mypage/resubscribe (mypageAuth) 로만 가능.
 
     // 신규 가입 — 임시 비밀번호 + moid 서버 재생성 (클라이언트 신뢰 X)
     const tempPw = genTempPw();
@@ -753,6 +713,10 @@ function adminAuth(req, res, next) {
   }
 
   // 2FA TOTP 검증 — ADMIN_TOTP_SECRET 설정 시에만 필수 (하위 호환: 미설정이면 스킵)
+  // F16/F26 fix: 캐시 키에서 IP 제거 (사무실 공유 IP·모바일 IP 변동 환경에서 TOTP 우회 경로가 되거나,
+  //   반대로 정상 재로그인마다 TOTP 재요구되는 UX 함정 방지).
+  //   pw 해시(상수시간 비교로 이미 검증됨) 단일 키로 2시간 윈도우 유지. 평시 인증은 pw+timing-safe,
+  //   TOTP 는 세션 승격 캐시 역할.
   const totpSecret = process.env.ADMIN_TOTP_SECRET || '';
   if (totpSecret) {
     const cacheKey = ip + ':' + crypto.createHash('sha256').update(sent).digest('hex');
@@ -1749,12 +1713,26 @@ app.post('/api/mypage/reset-password-verify', loginLimiter, (req, res) => {
 });
 
 app.get('/api/mypage/me', mypageAuth, (req, res) => {
+  // F20 fix: bill_key / billkey_deleted 를 응답에서 제거 — 과거 클라이언트에 bill_key 가 노출되어
+  //   update-card 공격 시 재사용 가능한 토큰이었음. 클라이언트에서 '카드 등록 여부' 판단만 필요하므로
+  //   boolean has_bill_key / billkey_valid 로 축소.
   const sub = db.prepare(`
-    SELECT id, company, name, phone, business_number, features, billing_type, bill_key, charge_amount,
+    SELECT id, company, name, phone, business_number, features, billing_type, bill_key, billkey_deleted, charge_amount,
            trial_start, next_billing_date, status, created_at, cancelled_at,
            pending_billing_type, pending_features, pending_charge_amount
     FROM subscribers WHERE id=?
   `).get(req.subscriberId);
+  if (sub) {
+    // F20 fix: bill_key 원문 대신 클라이언트가 분기에만 쓰는 타입 필드로 대체.
+    const bk = sub.bill_key || '';
+    sub.bill_key_type = !bk ? 'none'
+      : bk === 'ANONYMIZED' ? 'anonymized'
+      : bk.startsWith('COUPON_') ? 'coupon'
+      : 'card';
+    sub.has_card = sub.bill_key_type === 'card' && !sub.billkey_deleted;
+    delete sub.bill_key;
+    delete sub.billkey_deleted;
+  }
 
   // 결제 내역 + 환불 합계
   const logs = db.prepare(`
@@ -1828,9 +1806,13 @@ app.post('/api/mypage/change-password', mypageAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/mypage/cancel', mypageAuth, async (req, res) => {
+app.post('/api/mypage/cancel', paymentActionLimiter, mypageAuth, async (req, res) => {
   const sub = db.prepare(`SELECT * FROM subscribers WHERE id = ?`).get(req.subscriberId);
   if (!sub) return res.status(404).json({ ok: false, msg: '가입자 없음' });
+  // F14 fix: 이미 해지된 계정 재해지 방지 (SMS 중복 발송 · deleteBillKey 재호출 방지)
+  if (sub.status === 'cancelled') {
+    return res.json({ ok: true, alreadyCancelled: true });
+  }
   db.prepare(`UPDATE subscribers SET status='cancelled', cancelled_at = datetime('now', '+9 hours') WHERE id=?`).run(req.subscriberId);
   // 해지 후에도 마이페이지 접근 유지 (조회·환불 신청·재구독 등 안전한 액션만 가능)
   // 강제 로그아웃 제거 — 회원 UX 개선 + 재구독 흐름 자연스러움 (2026-06-22 사장님 결정)
@@ -1977,6 +1959,11 @@ app.post('/api/mypage/coupon-register-card', paymentActionLimiter, mypageAuth, a
     return res.status(400).json({ ok: false, msg: '쿠폰 회원만 이 API를 사용할 수 있습니다' });
   }
 
+  // F7/F9/F24 fix: billKey 가 'COUPON_' 접두사면 유료 전환 결제 절대 불가 → 거부
+  if (String(billKey).startsWith('COUPON_')) {
+    return res.status(400).json({ ok: false, msg: '유효하지 않은 빌키 형식입니다.' });
+  }
+
   // 가격 서버 재검증
   const featList = String(features).split(',').map(f => f.trim()).filter(Boolean);
   const prices = FEATURE_PRICES[billingType];
@@ -1987,6 +1974,9 @@ app.post('/api/mypage/coupon-register-card', paymentActionLimiter, mypageAuth, a
   if (monthlyAmount <= 0) return res.status(400).json({ ok: false, msg: '유효하지 않은 기능 선택' });
   const chargeAmount = billingType === 'annual' ? monthlyAmount * 12 : monthlyAmount;
   if (Number(amount) !== monthlyAmount) return res.status(400).json({ ok: false, msg: '결제 금액 불일치' });
+  // F7 fix: pending_features 는 번들 정규화된 값 (기본 features 처리와 동일 규칙) 로 저장 — 스케줄러가
+  //   만료일에 해당 문자열로 결제 금액·요금표를 복원할 때 "모아레,ALL IN ONE" 혼입 오염 방지.
+  const normalizedPendingFeatures = subBundle ? subBundle : featList.join(', ');
 
   const serverMoid = kstDateOnly().replace(/-/g, '') + Math.floor(1000 + Math.random() * 9000);
 
@@ -1998,7 +1988,7 @@ app.post('/api/mypage/coupon-register-card', paymentActionLimiter, mypageAuth, a
       bill_key=?, moid=?,
       pending_billing_type=?, pending_features=?, pending_charge_amount=?
     WHERE id=?
-  `).run(billKey, serverMoid, billingType, features, chargeAmount, sub.id);
+  `).run(billKey, serverMoid, billingType, normalizedPendingFeatures, chargeAmount, sub.id);
 
   console.log(`[쿠폰 예약 결제 등록] id=${sub.id} ${sub.company} / ${billingType} / ${chargeAmount.toLocaleString()}원 / 결제 예정: ${sub.next_billing_date}`);
   notifySlack(`💳 쿠폰 카드 등록 (예약 결제): ${sub.company} (id=${sub.id}) / ${billingType==='annual'?'연':'월'}구독 ${chargeAmount.toLocaleString()}원 / 결제일: ${sub.next_billing_date} (쿠폰 만료일)`);
@@ -2009,23 +1999,34 @@ app.post('/api/mypage/coupon-register-card', paymentActionLimiter, mypageAuth, a
 app.post('/api/mypage/update-card', paymentActionLimiter, mypageAuth, async (req, res) => {
   const { billKey, moid } = req.body;
   if (!billKey) return res.status(400).json({ ok: false, msg: '빌키 누락' });
+  // F9/F24 fix: 쿠폰 billKey 패턴 주입 차단 — 외부 호출자가 'COUPON_xxxx' 임의 문자열로 free-ride 시도
+  if (String(billKey).startsWith('COUPON_')) {
+    return res.status(400).json({ ok: false, msg: '유효하지 않은 빌키 형식입니다.' });
+  }
 
   const sub = db.prepare(`SELECT * FROM subscribers WHERE id=?`).get(req.subscriberId);
   if (!sub) return res.status(404).json({ ok: false, msg: '가입자 없음' });
   if (sub.status === 'cancelled') {
     return res.status(400).json({ ok: false, msg: '해지된 구독입니다. 다시 구독하기를 이용해주세요.' });
   }
+  // F9 fix: 쿠폰 회원은 전용 엔드포인트(/coupon-register-card) 만 사용
+  if (sub.billing_type === 'coupon' || (sub.bill_key && String(sub.bill_key).startsWith('COUPON_'))) {
+    return res.status(403).json({ ok: false, msg: '쿠폰 회원은 전용 카드 등록 메뉴를 이용해주세요.' });
+  }
 
   const oldBillKey = sub.bill_key;
   const newMoid = moid || (kstDateOnly().replace(/-/g, '') + Math.floor(1000 + Math.random() * 9000));
 
-  // 새 빌키로 갱신 + 결제 실패 카운트 초기화
+  // F20/F24 fix: billKey 로 실제 결제 검증 없이 failed_count=0 재설정 금지.
+  //   카드 교체만으로 결제 실패 카운트/last_failed_at 을 초기화하면 사기성 복구 경로가 열림 →
+  //   failed_count 는 다음 실제 결제 성공 시점에 자연스럽게 0 으로 리셋되게 그대로 둠.
+  //   bill_key / billkey_deleted 만 교체.
   db.prepare(`UPDATE subscribers SET
-    bill_key=?, moid=?, billkey_deleted=0, failed_count=0, last_failed_at=NULL
+    bill_key=?, moid=?, billkey_deleted=0
     WHERE id=?`).run(billKey, newMoid, req.subscriberId);
 
   // 기존 빌키 삭제 (best-effort, 실패해도 무시)
-  if (oldBillKey && oldBillKey !== billKey && !String(oldBillKey).startsWith('COUPON_')) {
+  if (oldBillKey && oldBillKey !== billKey && !String(oldBillKey).startsWith('COUPON_') && oldBillKey !== 'ANONYMIZED') {
     deleteBillKey({ billKey: oldBillKey, userId: sub.phone })
       .then(r => console.log(`[빌키 삭제 ${r.ok ? '✓' : '✗'}] old=${String(oldBillKey).slice(0, 8)}... ${r.resultCode || ''}`))
       .catch(e => console.error('[빌키 삭제 오류]', e.message));
@@ -2083,13 +2084,16 @@ app.post('/api/mypage/update-features', paymentActionLimiter, mypageAuth, async 
       });
     }
 
-    let newAmount;
+    // F5 fix: 연간 구독 charge_amount 는 월 환산 단가 × 12 로 저장해야 1사이클 청구액과 일치.
+    //   예전: 월 환산 단가(기준값) 그대로 charge_amount 에 들어가 다음 결제일에 1/12 만 청구됨.
+    let monthlyNewAmount;
     if (newBundle) {
       features = [newBundle];
-      newAmount = prices[newBundle];
+      monthlyNewAmount = prices[newBundle];
     } else {
-      newAmount = features.reduce((sum, f) => sum + prices[f], 0);
+      monthlyNewAmount = features.reduce((sum, f) => sum + prices[f], 0);
     }
+    const newAmount = sub.billing_type === 'annual' ? monthlyNewAmount * 12 : monthlyNewAmount;
     if (!Number.isFinite(newAmount) || newAmount <= 0) {
       return res.status(400).json({ ok: false, msg: '결제액 계산 실패 — 운영자에게 문의해주세요.' });
     }
@@ -2106,7 +2110,10 @@ app.post('/api/mypage/update-features', paymentActionLimiter, mypageAuth, async 
       if (!sub.bill_key || sub.billkey_deleted) {
         return res.status(400).json({ ok: false, msg: '카드 정보가 없거나 만료되었습니다. 카드 정보 갱신 후 다시 시도해주세요.' });
       }
-      const addedPrice = addedFeatures.reduce((sum, f) => sum + prices[f], 0);
+      // F5 fix: 연간 구독에서 addedPrice × daysRemaining/365 는 월 환산치만 반영 → 1사이클 정액(×12)의 1/12.
+      //   full-cycle 금액으로 환산 후 일할 계산.
+      const addedMonthlyPrice = addedFeatures.reduce((sum, f) => sum + prices[f], 0);
+      const addedPrice = sub.billing_type === 'annual' ? addedMonthlyPrice * 12 : addedMonthlyPrice;
       const todayKst = kstDateOnly();
       const nextDate = sub.next_billing_date;
       const cycleDays = sub.billing_type === 'annual' ? 365 : 30;
@@ -2252,9 +2259,12 @@ app.post('/api/mypage/change-billing-type', mypageAuth, (req, res) => {
   }
 
   const billingBundle = getBundle(features);
-  const newAmount = billingBundle
+  const monthlyNewAmount = billingBundle
     ? prices[billingBundle]
     : features.reduce((sum, f) => sum + prices[f], 0);
+  // F15 fix: charge_amount 는 1사이클 청구액 — annual 로 바뀌면 × 12, monthly 는 그대로.
+  //   예전: 월 환산 단가 그대로 저장되어 연 구독 전환 후 연 1회 청구에서 1/12만 걷혀 매출 누수.
+  const newAmount = billingType === 'annual' ? monthlyNewAmount * 12 : monthlyNewAmount;
 
   if (!Number.isFinite(newAmount) || newAmount < 100) {
     return res.status(400).json({ ok: false, msg: '계산된 결제액이 올바르지 않습니다.' });

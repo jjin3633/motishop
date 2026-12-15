@@ -256,38 +256,8 @@ try {
   if (r.changes > 0) console.log(`[migration] cancelled_at 백필: ${r.changes}건`);
 } catch (e) { console.error('[migration cancelled_at 백필] 실패:', e.message); }
 
-// 테스트 가입자 정리 (2026-05-06) — 사용자 지정
-// 종속 테이블(billing_logs / sessions / 등)까지 cascade 삭제. 0건이면 NoOp (idempotent)
-try {
-  const TEST_COMPANIES = [
-    '모티 필라테스 강남점',
-    '바디밸런스 체형교정센터',
-    '필라테스 하우스 홍대',
-    '코어핏 재활센터',
-  ];
-  const placeholders = TEST_COMPANIES.map(() => '?').join(',');
-  const targets = db.prepare(
-    `SELECT id, company FROM subscribers WHERE company IN (${placeholders})`
-  ).all(...TEST_COMPANIES);
-
-  if (targets.length > 0) {
-    const childTables = ['sessions', 'billing_logs', 'subscriber_changes', 'terms_consents', 'refunds', 'payment_notis'];
-    const tx = db.transaction((rows) => {
-      for (const r of rows) {
-        for (const t of childTables) {
-          try { db.prepare(`DELETE FROM ${t} WHERE subscriber_id=?`).run(r.id); } catch (e) { /* 컬럼 없을 수 있음 */ }
-        }
-        db.prepare(`DELETE FROM subscribers WHERE id=?`).run(r.id);
-      }
-    });
-    tx(targets);
-    const summary = targets.map(t => `${t.company}(id=${t.id})`).join(', ');
-    console.log(`[migration] 테스트 가입자 ${targets.length}건 삭제: ${summary}`);
-  }
-} catch (e) { console.error('[migration 테스트가입자 삭제] 실패:', e.message); }
-
-// 운영 오픈 정리 마이그레이션은 2026-05-06 1회 실행 후 영구 제거 (실수로 재발 방지)
-// 결과: 1건 삭제 (풀림스킨앤바디 id=9). 이후 가입자는 절대 삭제하지 않음.
+// 2026-05-06 테스트 가입자 정리 migration은 1회 실행 후 영구 제거됨.
+// 운영 가입자가 같은 회사명으로 가입하면 매 부팅마다 cascade 삭제될 위험 때문에 제거.
 
 // ── 자체 분석(Analytics) 테이블 — 2026-06-18 추가 ──
 // 운영 데이터(subscribers, billing_logs 등) 와 격리됨. FK 없음. 안전.

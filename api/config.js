@@ -37,4 +37,7 @@ module.exports = {
   SOLAPI_FROM: process.env.SOLAPI_FROM || '',  // 사전 등록된 발신번호
   // phone HMAC-SHA256 시크릿 (익명화 후 재가입 판별용 · 원본 phone 재식별 방지)
   PHONE_HASH_SECRET: required('PHONE_HASH_SECRET'),
+  // InnoPay 노티 발신 IP 화이트리스트 (쉼표 구분). 비어 있으면 IP 화이트리스트 검증 skip.
+  // F30 — 변수가 export되지 않아 server.js 의 IP 체크가 상시 bypass되던 버그 수정.
+  INNOPAY_NOTI_IPS: process.env.INNOPAY_NOTI_IPS || '',
 };

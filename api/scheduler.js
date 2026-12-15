@@ -17,6 +17,9 @@ function genMoid() {
 }
 
 function addPeriod(dateStr, billingType) {
+  // F28 fix: billingType === 'coupon' 등 미지원 값이 default else 로 떨어져 +1년 예약되던 버그.
+  //   coupon 회원은 scheduleCouponExpiry 가 별도 처리하므로 여기 들어오면 안 됨 → throw.
+  //   호출자(subscribe/reactivate/charge-success) 가 'monthly'|'annual' 외 값 넘기면 즉시 실패.
   const d = new Date(dateStr);
   if (billingType === 'monthly') {
     // 월말 롤오버 안전 처리 — 1/31 + 1month = 3/3 같은 자동 보정 방지
@@ -26,8 +29,10 @@ function addPeriod(dateStr, billingType) {
     d.setMonth(d.getMonth() + 1);
     const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
     d.setDate(Math.min(targetDay, lastDay));
-  } else {
+  } else if (billingType === 'annual') {
     d.setFullYear(d.getFullYear() + 1);
+  } else {
+    throw new Error(`addPeriod: 지원하지 않는 billingType=${billingType}`);
   }
   return kstDateOnly(d);
 }
@@ -319,37 +324,48 @@ function scheduleAutoDelete() {
 
       if (!targets.length) return;
 
-      const tx = db.transaction((rows) => {
-        for (const r of rows) {
-          // 개인정보 마스킹
-          const nameMasked = r.name && r.name.length > 0
-            ? r.name.charAt(0) + '*'.repeat(Math.max(1, r.name.length - 1))
-            : '익명';
-          const phoneDigits = String(r.phone || '').replace(/[^0-9]/g, '');
-          const phoneMasked = phoneDigits.length >= 4
-            ? '010-****-' + phoneDigits.slice(-4)
-            : '010-****-****';
-
-          db.prepare(`UPDATE subscribers SET
-            name = ?,
-            phone = ?,
-            business_number = NULL,
-            email = NULL,
-            bill_key = 'ANONYMIZED',
-            pw_hash = NULL,
-            pw_salt = NULL,
-            anonymized_at = datetime('now', '+9 hours')
-            WHERE id = ?`).run(nameMasked, phoneMasked, r.id);
-
-          // 세션만 삭제 (로그인 세션 무의미), 이력 테이블은 모두 유지
+      // F25 fix: phone UNIQUE 인덱스 때문에 '010-****-1234' 같은 마스킹 값이 2명 이상 겹치면
+      //   하나의 큰 트랜잭션 전체가 롤백되며 매일 재시도해도 영구 실패했음.
+      //   → 가입자별 단일 트랜잭션 + collision 발생 시 phone 에 유니크 접미(ANON-{id}) 사용.
+      const succeeded = [];
+      const failed = [];
+      for (const r of targets) {
+        const nameMasked = r.name && r.name.length > 0
+          ? r.name.charAt(0) + '*'.repeat(Math.max(1, r.name.length - 1))
+          : '익명';
+        const phoneDigits = String(r.phone || '').replace(/[^0-9]/g, '');
+        const defaultMasked = phoneDigits.length >= 4
+          ? '010-****-' + phoneDigits.slice(-4)
+          : '010-****-****';
+        // phone UNIQUE 는 반드시 id 로 보장 (collision 영구 방지)
+        const uniqMasked = `ANON-${r.id}`;
+        const anonTx = db.transaction(() => {
+          try {
+            db.prepare(`UPDATE subscribers SET
+              name = ?, phone = ?, business_number = NULL, email = NULL,
+              bill_key = 'ANONYMIZED', pw_hash = NULL, pw_salt = NULL,
+              anonymized_at = datetime('now', '+9 hours')
+              WHERE id = ?`).run(nameMasked, defaultMasked, r.id);
+          } catch (e) {
+            if (/UNIQUE/i.test(e.message)) {
+              // 재시도: id 기반 유니크 값으로 강제 (phone 노출 없음 + 매일 반복 실패 방지)
+              db.prepare(`UPDATE subscribers SET
+                name = ?, phone = ?, business_number = NULL, email = NULL,
+                bill_key = 'ANONYMIZED', pw_hash = NULL, pw_salt = NULL,
+                anonymized_at = datetime('now', '+9 hours')
+                WHERE id = ?`).run(nameMasked, uniqMasked, r.id);
+            } else throw e;
+          }
           try { db.prepare(`DELETE FROM sessions WHERE subscriber_id=?`).run(r.id); } catch (e) {}
-        }
-      });
-      tx(targets);
+        });
+        try { anonTx(); succeeded.push(r); }
+        catch (e) { failed.push({ r, err: e.message }); console.error(`[자동익명화 실패] id=${r.id}: ${e.message}`); }
+      }
 
-      const summary = targets.map(t => `${t.company}(id=${t.id})`).join(', ');
-      console.log(`[자동익명화] ${targets.length}건 마스킹 처리: ${summary}`);
-      notifySlack(`🔒 자동 익명화 완료: 해지 후 30일 경과 ${targets.length}건 개인정보 마스킹\n${summary}`);
+      const summary = succeeded.map(t => `${t.company}(id=${t.id})`).join(', ');
+      if (succeeded.length) console.log(`[자동익명화] ${succeeded.length}건 마스킹 처리: ${summary}`);
+      if (failed.length) notifySlack(`🔴 자동익명화 부분 실패 ${failed.length}건: ${failed.map(f => f.r.company).join(', ')}`);
+      if (succeeded.length) notifySlack(`🔒 자동 익명화 완료: 해지 후 30일 경과 ${succeeded.length}건 개인정보 마스킹\n${summary}`);
     } catch (e) {
       console.error('[자동익명화 오류]', e);
       notifySlack(`🔴 자동익명화 cron 예외: ${e.message}`);

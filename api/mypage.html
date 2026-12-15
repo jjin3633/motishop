@@ -831,9 +831,10 @@ function renderStatusPeriod(s) {
   const nextDate = (s.next_billing_date||'').slice(0,10);
   const trialEnd = (s.next_billing_date||'').slice(0,10);  // trial 종료일 = 첫 결제일
 
-  // 쿠폰 회원 (billing_type='coupon' OR bill_key='COUPON_...') 판별
-  const isCouponMember = s.billing_type === 'coupon' || (s.bill_key && String(s.bill_key).startsWith('COUPON_'));
-  const cardRegistered = s.bill_key && !String(s.bill_key).startsWith('COUPON_');
+  // 쿠폰 회원 (billing_type='coupon' OR bill_key_type='coupon') 판별
+  // F20: 서버가 bill_key 원문 대신 bill_key_type / has_card 를 내려줌.
+  const isCouponMember = s.billing_type === 'coupon' || s.bill_key_type === 'coupon';
+  const cardRegistered = s.bill_key_type === 'card';
 
   if (isCouponMember && s.status === 'active') {
     // 쿠폰 활성 (만료 전)
@@ -911,9 +912,9 @@ async function showApp() {
   badge.className = 'status-badge ' + cls;
   badge.textContent = txt;
 
-  // 쿠폰 회원 판별 (카드 미등록/등록 구분)
-  const isCouponMember = s.billing_type === 'coupon' || (s.bill_key && String(s.bill_key).startsWith('COUPON_'));
-  const isCouponCardless = isCouponMember && s.bill_key && String(s.bill_key).startsWith('COUPON_');
+  // 쿠폰 회원 판별 (카드 미등록/등록 구분) — F20: bill_key_type 기반
+  const isCouponMember = s.billing_type === 'coupon' || s.bill_key_type === 'coupon';
+  const isCouponCardless = isCouponMember && s.bill_key_type === 'coupon';
   const isCouponCarded = isCouponMember && !isCouponCardless && s.pending_billing_type;
 
   // 쿠폰 카드 등록됨(예약 결제 대기) 박스 표시
@@ -1109,8 +1110,8 @@ function renderFeatList() {
     .filter(Boolean);
   let availFeats = ALL_FEATURES.filter(f => !subscribed.includes(f.key));
 
-  // 쿠폰 회원(카드 미등록) — 기능 추가/변경 UI 전면 차단 (예약 결제 오염 방지)
-  const isCouponCardless = s.bill_key && String(s.bill_key).startsWith('COUPON_');
+  // 쿠폰 회원(카드 미등록) — 기능 추가/변경 UI 전면 차단 (예약 결제 오염 방지) · F20
+  const isCouponCardless = s.bill_key_type === 'coupon';
   if (isCouponCardless) {
     availFeats = [];
   }
@@ -1190,8 +1191,8 @@ function renderBillingSwitch() {
   const s = currentSubscriber;
   if (!s || s.status === 'cancelled') { document.getElementById('billingSwitchBox').style.display = 'none'; return; }
 
-  // 쿠폰 회원(카드 미등록) — 구독 유형 변경 UI 차단 (예약 결제 오염 방지)
-  const isCouponCardless = s.bill_key && String(s.bill_key).startsWith('COUPON_');
+  // 쿠폰 회원(카드 미등록) — 구독 유형 변경 UI 차단 (예약 결제 오염 방지) · F20
+  const isCouponCardless = s.bill_key_type === 'coupon';
   if (isCouponCardless) { document.getElementById('billingSwitchBox').style.display = 'none'; return; }
 
   const isMonthly = s.billing_type !== 'annual';
@@ -1624,12 +1625,10 @@ async function submitResub() {
     return;
   }
 
-  // 2) 케이스 분기 — bill_key 접두어로만 쿠폰 카드 미등록 판별
-  // billing_type이 다른 액션으로 변경되어도 bill_key가 COUPON_이면 예약 결제 (버그 방어)
+  // 2) 케이스 분기 — bill_key_type='coupon' 이면 쿠폰 카드 미등록 (F20)
   const isCouponActiveCardless =
     currentSubscriber?.status === 'active' &&
-    currentSubscriber?.bill_key &&
-    String(currentSubscriber.bill_key).startsWith('COUPON_');
+    currentSubscriber?.bill_key_type === 'coupon';
 
   try {
     const endpoint = isCouponActiveCardless ? '/api/mypage/coupon-register-card' : '/api/mypage/resubscribe';
