@@ -63,6 +63,14 @@ async function chargeSubscriber(sub) {
   const isCouponPaidTransition = sub.billing_type === 'coupon' && sub.pending_charge_amount && sub.pending_billing_type;
   const chargeAmount = isCouponPaidTransition ? sub.pending_charge_amount : sub.charge_amount;
 
+  // 결제 전 billingType 선검증 — addPeriod가 charge 성공 후 throw하면 돈 받고 DB 미반영 사고
+  const effectiveBillingType = isCouponPaidTransition ? sub.pending_billing_type : sub.billing_type;
+  if (!['monthly', 'annual'].includes(effectiveBillingType)) {
+    console.error(`[스킵] ${sub.company} (id=${sub.id}) — 지원하지 않는 billingType=${effectiveBillingType}`);
+    notifySlack(`⚠️ 결제 스킵: ${sub.company} (id=${sub.id}) — 지원하지 않는 billingType=${effectiveBillingType}. 수동 확인 필요`);
+    return;
+  }
+
   const result = await chargeWithRetry({
     billKey: sub.bill_key,
     moid,
@@ -78,7 +86,6 @@ async function chargeSubscriber(sub) {
     // 성공 — billing_logs INSERT + subscribers UPDATE를 원자적 트랜잭션으로 처리
     // 크래시 시 둘 다 rollback → 다음 cron에서 cycle_date 멱등성으로 재처리 안전
     // 쿠폰→유료 전환 시 pending 값을 실 컬럼으로 승격
-    const effectiveBillingType = isCouponPaidTransition ? sub.pending_billing_type : sub.billing_type;
     const next = addPeriod(sub.next_billing_date, effectiveBillingType);
     const txResult = db.transaction(() => {
       db.prepare(`INSERT INTO billing_logs (subscriber_id, moid, amount, result_code, result_msg, trans_seq, cycle_date) VALUES (?, ?, ?, ?, ?, ?, ?)`)
